@@ -12,8 +12,10 @@ Usage:
 import os
 import sys
 import time
+import threading
 from collections import OrderedDict
 from datetime import datetime
+from multiprocessing.dummy import Pool as ThreadPool
 
 import click
 import numpy as np
@@ -26,6 +28,7 @@ from pymoo.operators.crossover.sbx import SBX
 from pymoo.operators.mutation.pm import PM
 from pymoo.operators.sampling.rnd import FloatRandomSampling
 from pymoo.optimize import minimize
+from pymoo.parallelization.starmap import StarmapParallelization
 
 from utils import (
     build_constraints,
@@ -34,8 +37,6 @@ from utils import (
     raw_key,
     resolve_constraints_and_objectives,
     save_results,
-    spec_direction,
-    validate_spec_selection,
 )
 
 
@@ -44,7 +45,8 @@ class AnalogOptProblem(ElementwiseProblem):
 
     def __init__(self, yaml_data, netlist_paths, project_root,
                  constraint_specs, objective_specs, target_specs,
-                 sim_env_class, corner_sim, num_process, yaml_path):
+                 sim_env_class, corner_sim, num_process, yaml_path,
+                 n_workers=1):
         self.params_id = list(yaml_data['params'].keys())
         params_bounds = list(yaml_data['params'].values())
         n_var = len(self.params_id)
@@ -63,13 +65,25 @@ class AnalogOptProblem(ElementwiseProblem):
             raise ValueError("NSGA-II requires at least 1 objective. "
                            "Check your --constraints/--objectives split.")
 
-        super().__init__(
+        # Set up parallel evaluation runner
+        if n_workers > 1:
+            self._pool = ThreadPool(processes=n_workers)
+            elementwise_runner = StarmapParallelization(self._pool.starmap)
+        else:
+            self._pool = None
+            elementwise_runner = None
+
+        kwargs = dict(
             n_var=n_var,
             n_obj=n_obj,
             n_constr=n_constr,
             xl=xl,
             xu=xu,
         )
+        if elementwise_runner is not None:
+            kwargs['elementwise_runner'] = elementwise_runner
+
+        super().__init__(**kwargs)
 
         # Set up simulation environment
         if corner_sim:
@@ -88,6 +102,7 @@ class AnalogOptProblem(ElementwiseProblem):
 
         # Store raw spec keys for worst-case aggregation
         self._raw_spec_keys = None
+        self._lock = threading.Lock()
 
         self.num_failed = 0
         self.num_evaluated = 0
@@ -131,9 +146,11 @@ class AnalogOptProblem(ElementwiseProblem):
                 out['G'] = np.full(self.n_constr, 1e10)
             self._last_raw_specs = {}
             self._last_feasible = False
-            self.num_failed += 1
+            with self._lock:
+                self.num_failed += 1
         finally:
-            self.num_evaluated += 1
+            with self._lock:
+                self.num_evaluated += 1
 
     def _worst_case_specs(self, specs_list):
         """Per-spec worst-case across PVT corners (mirrors env.py logic)."""
@@ -149,7 +166,7 @@ class AnalogOptProblem(ElementwiseProblem):
         # _max specs: higher = worse, so negate before argmin
         reverse_indices = [
             i for i, rk in enumerate(raw_keys)
-            if spec_direction(self._find_target_key(rk)) == 'max'
+            if rk + '_max' in self.target_specs
         ]
         worst = all_specs.copy()
         worst[:, reverse_indices] *= -1.0
@@ -158,13 +175,14 @@ class AnalogOptProblem(ElementwiseProblem):
 
         return dict(zip(raw_keys, worst_vals))
 
-    def _find_target_key(self, raw_k):
-        """Find the target_spec key matching a raw key."""
-        for tk in self.target_specs:
-            if raw_key(tk) == raw_k:
-                return tk
-        return raw_k
+    def close(self):
+        if self._pool is not None:
+            self._pool.close()
+            self._pool.join()
+            self._pool = None
 
+    def __del__(self):
+        self.close()
 
 class OptimizationCallback(Callback):
     """Records population at each generation for later analysis."""
@@ -231,12 +249,16 @@ def _parse_spec_list(ctx, param, value):
               help='Simulate over all PVT corners (worst-case per spec).')
 @click.option('--num_process', default=None, type=int,
               help='Parallel ngspice processes per evaluation.')
+@click.option('--n_workers', default=1, type=int,
+              help='Number of parallel workers for evaluating individuals. '
+                   'Uses ThreadPool (os.system releases GIL). Default: 1 (sequential).')
 @click.option('--morl_root', default='../morl-ckt-sizing',
               help='Path to morl-ckt-sizing project root for eval_engines import.')
 @click.option('--verbose/--quiet', default=False,
               help='Show pymoo progress output.')
 def main(yaml_path, constraints, objectives, pop_size, n_gen, seed,
-         output_dir, run_name, corner_sim, num_process, morl_root, verbose):
+         output_dir, run_name, corner_sim, num_process, n_workers,
+         morl_root, verbose):
     """Run NSGA-II on an analog circuit sizing problem.
 
     Uses pymoo's NSGA-II with constrained dominance to find Pareto-optimal
@@ -299,6 +321,7 @@ def main(yaml_path, constraints, objectives, pop_size, n_gen, seed,
         corner_sim=corner_sim,
         num_process=num_process,
         yaml_path=yaml_path,
+        n_workers=n_workers,
     )
 
     # --- Algorithm ---
@@ -338,6 +361,7 @@ def main(yaml_path, constraints, objectives, pop_size, n_gen, seed,
         'num_process': num_process,
     }
     save_results(output_dir, run_name, res, problem, config, callback)
+    problem.close()
 
     # --- Report ---
     n_feasible = 0
